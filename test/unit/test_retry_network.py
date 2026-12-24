@@ -381,6 +381,51 @@ def test_secret_masking(caplog):
     assert ret == {}
 
 
+def test_secret_masking_headers_and_url(caplog, monkeypatch):
+    # SNOW-3675593: _handle_unknown_error logged the request headers and URL
+    # unmasked. Opt out of the logger-level masking filter so only the
+    # call-site masking is exercised.
+    from snowflake.connector.logging_utils.filters import (
+        DISABLE_LOG_SECRET_MASKING_ENV,
+    )
+
+    monkeypatch.setenv(DISABLE_LOG_SECRET_MASKING_ENV, "true")
+    connection = mock_connection()
+    connection.errorhandler = Mock(return_value=None)
+
+    rest = SnowflakeRestful(
+        host="testaccount.snowflakecomputing.com", port=443, connection=connection
+    )
+
+    header_token = "_Y1ZNETTn5/qfUWj3JedbHeaderTokenValue"
+    url_signature = "abcdef0123456789abcdefSIGNATURE"
+    default_parameters = {
+        "method": "POST",
+        "full_url": "https://testaccount.snowflakecomputing.com/?sig=" + url_signature,
+        "headers": {"Authorization": f'Snowflake Token="{header_token}"'},
+        "data": None,
+    }
+
+    def fake_request_exec(**kwargs):
+        return None
+
+    rest._request_exec = fake_request_exec
+
+    with caplog.at_level(logging.ERROR):
+        ret = rest.fetch(timeout=10, **default_parameters)
+    assert ret == {}
+    assert "Failed to get the response. Hanging?" in caplog.text
+    assert header_token not in caplog.text
+    assert url_signature not in caplog.text
+    assert "sig=****" in caplog.text
+
+    # the error handed to the connection's error handler is masked as well
+    assert connection.errorhandler.called
+    error_value = connection.errorhandler.call_args[0][3]
+    assert url_signature not in error_value["msg"]
+    assert "sig=****" in error_value["msg"]
+
+
 def test_retry_connection_reset_error(caplog):
     connection = mock_connection()
     connection.errorhandler = Mock(return_value=None)
