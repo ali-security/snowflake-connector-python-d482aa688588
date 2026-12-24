@@ -1,10 +1,7 @@
 name: Changelog Check
 
 on:
-  pull_request:
-    types: [opened, synchronize, labeled, unlabeled]
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
   check_change_log:

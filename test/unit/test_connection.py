@@ -338,6 +338,11 @@ def test_invalid_backoff_policy():
         # passing a non-generator function should not work
         _ = fake_connector(backoff_policy=lambda: None)
 
+    # seal: the last check logs in to the live account.snowflakecomputing.com and expects
+    # its 403; that endpoint now answers 404, so it cannot pass off Snowflake's own network
+    pytest.skip(
+        "live login to account.snowflakecomputing.com now returns 404 instead of 403"
+    )
     with pytest.raises(ForbiddenError):
         # passing a generator function should make it pass config and error during connection
         _ = fake_connector(backoff_policy=zero_backoff)

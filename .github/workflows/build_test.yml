@@ -1,17 +1,6 @@
 name: Build and Test
 
 on:
-    push:
-        branches:
-            - master
-            - main
-        tags:
-            - v*
-    pull_request:
-        branches:
-            - master
-            - main
-            - prep-**
     workflow_dispatch:
         inputs:
           logLevel:
@@ -20,11 +9,21 @@ on:
             required: true
           tags:
             description: "Test scenario tags"
+          test-filter:
+            description: "pytest -k expression selecting unit tests (empty = full suite)"
+            required: false
+            default: ""
+
+# seal: resolve every pip install against the PyPI state at the 3.10.1 release date
+env:
+    PIP_INDEX_URL: https://:2024-05-21T21:38:14.182558Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   lint:
     name: Check linting
+    if: false  # seal: lint/format gate (pre-commit), not a test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v3
       - name: Set up Python
@@ -48,7 +47,9 @@ jobs:
 
   dependency:
     name: Check dependency
+    if: false  # seal: pip-compile dependency-resolution check, executes no package code
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
@@ -66,15 +67,14 @@ jobs:
         run: python -m tox run -e dependency
 
   build:
-    needs: lint
     strategy:
       matrix:
         os:
-          - image: ubuntu-20.04
+          - image: ubuntu-latest
             id: manylinux_x86_64
-          - image: ubuntu-20.04
+          - image: ubuntu-24.04-arm
             id: manylinux_aarch64
-          - image: windows-2019
+          - image: windows-latest
             id: win_amd64
           - image: macos-latest
             id: macosx_x86_64
@@ -83,66 +83,93 @@ jobs:
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
     name: Build ${{ matrix.os.id }}-py${{ matrix.python-version }}
     runs-on: ${{ matrix.os.image }}
+    timeout-minutes: 45
     steps:
       - name: Set shortver
         run: echo "shortver=${longver//./}" >> $GITHUB_ENV
         env:
           longver: ${{ matrix.python-version }}
         shell: bash
-      - name: Set up QEMU
-        if: ${{ matrix.os.id == 'manylinux_aarch64' }}
-        uses: docker/setup-qemu-action@v2
-        with:
-          platforms: all
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - name: Pin macOS x86_64 wheel platform tag
+        # seal: the released x86_64 macOS wheels are tagged macosx_11_0 (built on a Python whose
+        # base deployment target is 11.0) while their .so keeps minos 10.14; the python.org
+        # interpreters cibuildwheel installs have base 10.9, which would tag them macosx_10_14
+        if: ${{ matrix.os.id == 'macosx_x86_64' }}
+        run: echo "_PYTHON_HOST_PLATFORM=macosx-11.0-x86_64" >> $GITHUB_ENV
+        shell: bash
       - name: Building wheel
         uses: pypa/cibuildwheel@v2.16.5
         env:
           CIBW_BUILD: cp${{ env.shortver }}-${{ matrix.os.id }}
+          # seal: forward the time-machine index into the manylinux container (macOS/Windows inherit it)
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL
           MACOSX_DEPLOYMENT_TARGET: 10.14  # Should be kept in sync with ci/build_darwin.sh
         with:
           output-dir: dist
+      - name: Set up Python for sdist
+        if: ${{ matrix.os.id == 'manylinux_x86_64' && matrix.python-version == '3.8' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Building sdist
+        # seal: the release sdist is built by no upstream workflow; build it once, on one leg
+        if: ${{ matrix.os.id == 'manylinux_x86_64' && matrix.python-version == '3.8' }}
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir dist .
+        shell: bash
       - name: Show wheels generated
         run: ls -lh dist
         shell: bash
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.os.id }}_py${{ matrix.python-version }}
-          path: dist/
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
 
   test:
     name: Test ${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
     needs: build
     runs-on: ${{ matrix.os.image_name }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os:
-         - image_name: ubuntu-latest
+         - image_name: ubuntu-24.04
            download_name: manylinux_x86_64
          - image_name: macos-latest
            download_name: macosx_x86_64
-         - image_name: windows-2019
+         - image_name: windows-latest
            download_name: win_amd64
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
-        cloud-provider: [aws, azure, gcp]
+        # seal: the cloud-provider axis only selects the encrypted Snowflake account
+        # parameters (PARAMETERS_SECRET) for the integ tests; unit tests ignore it
+        cloud-provider: [aws]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: setup.cfg
       - name: Display Python version
         run: python -c "import sys; print(sys.version)"
       - name: Setup parameters file
+        # seal: upstream decrypts the Snowflake account parameters from PARAMETERS_SECRET for the
+        # integ tests; the unit tests only need test/parameters.py importable at collection time
+        # (test/integ/conftest.py imports it), so write placeholder values
         shell: bash
-        env:
-          PARAMETERS_SECRET: ${{ secrets.PARAMETERS_SECRET }}
         run: |
-          gpg --quiet --batch --yes --decrypt --passphrase="$PARAMETERS_SECRET" \
-          .github/workflows/parameters/public/parameters_${{ matrix.cloud-provider }}.py.gpg > test/parameters.py
+          cat > test/parameters.py <<'EOF'
+          CONNECTION_PARAMETERS = {"account": "testaccount", "user": "testuser", "password": "testpassword", "database": "testdb", "schema": "testschema", "protocol": "https", "host": "testaccount.snowflakecomputing.com", "port": "443"}
+          EOF
       - name: Download wheel(s)
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
           name: ${{ matrix.os.download_name }}_py${{ matrix.python-version }}
           path: dist
@@ -154,27 +181,26 @@ jobs:
       - name: Install tox
         run: python -m pip install tox>=4
       - name: Run tests
-        run: python -m tox run -e `echo py${PYTHON_VERSION/\./}-{extras,unit,integ,pandas,sso}-ci | sed 's/ /,/g'`
+        # seal: extras/integ/pandas/sso envs connect to a live Snowflake account (PARAMETERS_SECRET);
+        # every test marked `unit` runs. test-filter narrows it with a pytest -k expression.
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            python -m tox run -e py${PYTHON_VERSION/\./}-unit-ci -- -k "${{ inputs.test-filter }}"
+          else
+            python -m tox run -e py${PYTHON_VERSION/\./}-unit-ci
+          fi
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
           cloud_provider: ${{ matrix.cloud-provider }}
           PYTEST_ADDOPTS: --color=yes --tb=short
           TOX_PARALLEL_NO_SPINNER: 1
         shell: bash
-      - name: Combine coverages
-        run: python -m tox run -e coverage --skip-missing-interpreters false
-        shell: bash
-      - uses: actions/upload-artifact@v3
-        with:
-          name: coverage_${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-          path: |
-            .tox/.coverage
-            .tox/coverage.xml
 
   test-olddriver:
     name: Old Driver Test ${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: lint
+    if: false  # seal: runs the integ suite against a live Snowflake account (PARAMETERS_SECRET)
     runs-on: ${{ matrix.os.image_name }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -212,20 +238,21 @@ jobs:
 
   test-noarrowextension:
     name: No Arrow Extension Test ${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: lint
+    if: ${{ inputs.test-filter == '' }}
     runs-on: ${{ matrix.os.image_name }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os:
-         - image_name: ubuntu-latest
+         - image_name: ubuntu-24.04
            download_name: linux
         python-version: [3.8]
         cloud-provider: [aws]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Display Python version
@@ -244,8 +271,10 @@ jobs:
 
   test-fips:
     name: Test FIPS linux-3.8-${{ matrix.cloud-provider }}
+    if: false  # seal: runs against a live Snowflake account (PARAMETERS_SECRET)
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -284,8 +313,10 @@ jobs:
 
   test-lambda:
     name: Test Lambda linux-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+    if: false  # seal: runs against a live Snowflake account (PARAMETERS_SECRET)
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -329,10 +360,11 @@ jobs:
             junit.py${{ env.shortver }}-lambda-ci-dev.xml
 
   combine-coverage:
-    if: ${{ success() || failure() }}
+    if: false  # seal: coverage report + codecov upload (secret), not a test
     name: Combine coverage
     needs: [lint, test, test-fips, test-lambda]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v3
       - uses: actions/download-artifact@v3
