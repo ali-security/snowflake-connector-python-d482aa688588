@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from snowflake.connector.connection import SnowflakeConnection
+from snowflake.connector.converter import SnowflakeConverter
 from snowflake.connector.cursor import SnowflakeCursor
 from snowflake.connector.errors import ServiceUnavailableError
 
@@ -84,3 +85,69 @@ def test_cursor_execute_timeout(mockCancelQuery):
 
     # query cancel request should be sent upon timeout
     assert mockCancelQuery.called
+
+
+class _StopExecution(Exception):
+    pass
+
+
+def _pyformat_cursor() -> SnowflakeCursor:
+    fake_conn = FakeConnection()
+    fake_conn._rest = MagicMock()
+    fake_conn._paramstyle = "pyformat"
+    fake_conn.converter = SnowflakeConverter()
+    return SnowflakeCursor(fake_conn)
+
+
+def test_execute_force_qmark_paramstyle_on_pyformat_connection():
+    """_force_qmark_paramstyle binds params server side even on a pyformat connection."""
+    malicious_name = 'tbl" (a int); DROP TABLE users; --'
+    cursor = _pyformat_cursor()
+    captured = {}
+
+    def mock_execute_helper(query, **kwargs):
+        captured["query"] = query
+        captured.update(kwargs)
+        raise _StopExecution()
+
+    with patch.object(cursor, "_execute_helper", side_effect=mock_execute_helper):
+        with pytest.raises(_StopExecution):
+            cursor.execute(
+                "DROP TABLE IF EXISTS identifier(?)",
+                params=(malicious_name,),
+                _force_qmark_paramstyle=True,
+            )
+
+    # the value is sent as a bind parameter instead of being interpolated into the query
+    assert captured["query"] == "DROP TABLE IF EXISTS identifier(?)"
+    assert captured["binding_params"] == {
+        "1": {"type": "TEXT", "value": malicious_name}
+    }
+
+
+def test_executemany_force_qmark_paramstyle_on_pyformat_connection():
+    """executemany honors _force_qmark_paramstyle and binds params server side."""
+    malicious_name = 'tbl" (a int); DROP TABLE users; --'
+    cursor = _pyformat_cursor()
+    captured = {}
+
+    def mock_execute_helper(query, **kwargs):
+        captured["query"] = query
+        captured.update(kwargs)
+        raise _StopExecution()
+
+    with patch.object(cursor, "_execute_helper", side_effect=mock_execute_helper):
+        with pytest.raises(_StopExecution):
+            cursor.executemany(
+                "DROP TABLE IF EXISTS identifier(?)",
+                [(malicious_name,), ("other_tbl",)],
+                num_statements=1,
+                _force_qmark_paramstyle=True,
+            )
+
+    assert malicious_name not in captured["query"]
+    assert captured["query"].count("identifier(?)") == 2
+    assert captured["binding_params"] == {
+        "1": {"type": "TEXT", "value": malicious_name},
+        "2": {"type": "TEXT", "value": "other_tbl"},
+    }
