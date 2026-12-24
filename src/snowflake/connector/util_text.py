@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import random
 import re
@@ -279,3 +280,7 @@ def random_string(
     """
     random_part = "".join([random.choice(choices) for _ in range(length)])
     return "".join([prefix, random_part, suffix])
+
+
+def _base64_bytes_to_str(x) -> str | None:
+    return base64.b64encode(x).decode("utf-8") if x else None
