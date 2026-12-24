@@ -513,3 +513,32 @@ def test_expired_detection():
             with pytest.raises(ProgrammingError):
                 cur.execute("select 1;")
     assert conn.expired
+
+
+@pytest.mark.skipolddriver
+def test_privatelink_connection_does_not_write_ocsp_cache_env(
+    mock_post_requests, monkeypatch
+):
+    """SNOW-3675581: connecting to a PrivateLink host must not write the
+    process-global SF_OCSP_RESPONSE_CACHE_SERVER_URL; the PrivateLink OCSP cache
+    URL is derived per connection inside OCSPServer instead, so one connection's
+    host cannot redirect the OCSP cache server used by other connections."""
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", raising=False)
+
+    fake_connector(host="testaccount.us-east-1.privatelink.snowflakecomputing.com")
+
+    assert "SF_OCSP_RESPONSE_CACHE_SERVER_URL" not in os.environ
+
+
+@pytest.mark.skipolddriver
+def test_connection_keeps_operator_ocsp_cache_env(mock_post_requests, monkeypatch):
+    """SNOW-3675581: an operator-set SF_OCSP_RESPONSE_CACHE_SERVER_URL is
+    honored as-is; opening a connection neither overwrites nor deletes it."""
+    operator_url = "http://ocsp.operator.example/ocsp_response_cache.json"
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", operator_url)
+
+    fake_connector()
+    assert os.environ.get("SF_OCSP_RESPONSE_CACHE_SERVER_URL") == operator_url
+
+    fake_connector(host="testaccount.us-east-1.privatelink.snowflakecomputing.com")
+    assert os.environ.get("SF_OCSP_RESPONSE_CACHE_SERVER_URL") == operator_url

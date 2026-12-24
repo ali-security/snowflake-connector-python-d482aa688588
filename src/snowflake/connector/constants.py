@@ -338,6 +338,22 @@ HTTP_HEADER_SERVICE_NAME = "X-Snowflake-Service"
 
 HTTP_HEADER_VALUE_OCTET_STREAM = "application/octet-stream"
 
+# Recognized Snowflake host suffixes, used whenever a host is about to be turned
+# into the authority of a URL the connector builds itself (OCSP cache-URL
+# derivation). Matching against these suffixes is done on a label boundary (the
+# candidate host must equal a suffix or end in f".{suffix}"), and the suffixes
+# pin the TLD to the connector's supported Snowflake TLDs. Matching is anchored
+# to a label boundary at the end of the host, so only the listed suffixes and
+# their subdomains are recognized.
+# Allowed: snowflakecomputing.com, snowflakecomputing.cn, snowflakecomputing.mil
+# (BCAP/DoD), <subdomain>.snowflakecomputing.com (incl. privatelink), etc.
+# Matching helpers live in _host_util so every subsystem shares one rule.
+_SNOWFLAKE_ALLOWED_HOST_SUFFIXES = (
+    "snowflakecomputing.com",
+    "snowflakecomputing.cn",
+    "snowflakecomputing.mil",
+)
+
 
 @unique
 class OCSPMode(Enum):
